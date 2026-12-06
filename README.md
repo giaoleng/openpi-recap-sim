@@ -225,7 +225,7 @@ export PYOPENGL_PLATFORM=egl
 
 ```bash
 python examples/libero/main.py \
-  --args.debug_raw_obs_only true \
+  --args.debug-raw-obs-only \
   --args.debug_task_id 0 \
   --args.debug_num_steps 5
 ```
@@ -242,8 +242,8 @@ python examples/libero/pistar_rlds_demo_processing.py \
   --data_dir "$WORK_ROOT/raw_libero_rlds" \
   --output_dir "$WORK_ROOT/lerobot_datasets" \
   --repo_name libero_demo \
-  --episodes_per_task 50 \
-  --overwrite false
+  --episodes-per-task 50 \
+  --no-overwrite
 
 # 检查生成的元数据与分片文件
 ls "$WORK_ROOT/lerobot_datasets/libero_demo"
@@ -361,7 +361,7 @@ python examples/libero/main.py \
       --args.task_suite_name "$suite" \
       --args.num_trials_per_task 30 \
       --args.seed 7 \
-      --args.save_lerobot_rollout true \
+      --args.save-lerobot-rollout \
       --args.rollout_reward_mode legacy \
       --args.rollout_output_dir "$WORK_ROOT/lerobot_datasets" \
       --args.rollout_repo_id "libero_rollout_round1_${suite}" \

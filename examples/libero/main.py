@@ -88,6 +88,7 @@ class Args:
     rollout_robot_type: str = "panda"
     rollout_fps: int = 10
     rollout_penalty_value: float = -1.0  # Value label used for failed episodes
+    rollout_reward_mode: str = "legacy"  # legacy复现历史实验；consistent使失败回报与价值标签一致
 
     seed: int = 7  # Random Seed (for reproducibility)
 
@@ -115,6 +116,11 @@ class LiberoRolloutLeRobotWriter:
         self._LeRobotDataset = LeRobotDataset
         self.repo_id = args.rollout_repo_id
         self.penalty_value = args.rollout_penalty_value
+        self.reward_mode = args.rollout_reward_mode
+        if self.reward_mode not in ("legacy", "consistent"):
+            raise ValueError("rollout_reward_mode must be legacy or consistent")
+        if not -1.0 <= self.penalty_value <= 0.0:
+            raise ValueError("rollout_penalty_value must be in [-1, 0]")
         # Rollout dataset stores flipped raw camera images at original LIBERO render resolution.
         self.image_size = LIBERO_ENV_RESOLUTION
 
@@ -122,6 +128,9 @@ class LiberoRolloutLeRobotWriter:
             self.dataset_path = pathlib.Path(args.rollout_output_dir) / self.repo_id
         else:
             self.dataset_path = pathlib.Path(HF_LEROBOT_HOME) / self.repo_id
+
+        if self.reward_mode == "consistent" and self.dataset_path.exists() and not args.rollout_overwrite:
+            raise ValueError("consistent reward mode requires a new dataset or explicit overwrite; do not mix reward conventions")
 
         if args.rollout_overwrite and self.dataset_path.exists():
             logging.warning(f"Removing existing rollout dataset at {self.dataset_path}")
@@ -253,6 +262,10 @@ class LiberoRolloutLeRobotWriter:
         reward_labels = np.full((episode_length,), -1.0 / float(episode_length), dtype=np.float32)
         if success:
             reward_labels[-1] = 0.0
+        elif self.reward_mode == "consistent":
+            # γ=1 时失败轨迹每个时间步的累计回报均为 penalty_value。
+            reward_labels.fill(0.0)
+            reward_labels[-1] = self.penalty_value
         else:
             reward_labels[-1] = -1.0
         return reward_labels

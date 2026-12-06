@@ -19,6 +19,8 @@
 | 每任务 Episode 数 | 50 |
 | 初始随机种子 | 7（初始状态按固定规则对齐） |
 | 对比方法 | A / B / C，B/C 同一初始化、混合数据与训练预算 |
+| 动作执行 | Action Horizon 15 / Replan Steps 5 / Flow Sampling Steps 10 / Euler |
+| 推理条件 | A/B 无 Advantage，C Positive；均不启用 CFG |
 | 成功定义 | 环境给出的任务成功标志 |
 | 比较原则 | 对齐任务 ID、初始状态/随机种子、动作执行设置及终止条件 |
 

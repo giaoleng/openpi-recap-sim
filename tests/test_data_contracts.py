@@ -176,5 +176,32 @@ class LoggingInitialization(unittest.TestCase):
         handler.close()
 
 
+class RolloutRewardContracts(unittest.TestCase):
+    def setUp(self):
+        path = ROOT / 'examples/libero/main.py'
+        cls = next(n for n in ast.parse(path.read_text()).body
+                   if isinstance(n, ast.ClassDef) and n.name == 'LiberoRolloutLeRobotWriter')
+        methods = [n for n in cls.body if isinstance(n, ast.FunctionDef)
+                   and n.name in ('_compute_value_labels', '_compute_reward_labels')]
+        namespace = {'np': np}
+        exec(compile(ast.fix_missing_locations(ast.Module(body=methods, type_ignores=[])),
+                     str(path), 'exec'), namespace)
+        self.value = namespace['_compute_value_labels']
+        self.reward = namespace['_compute_reward_labels']
+
+    def test_consistent_failure_matches_undiscounted_returns(self):
+        for length in (1, 4, 60):
+            writer = NS(penalty_value=-1.0, reward_mode='consistent')
+            for success in (True, False):
+                reward = self.reward(writer, length, success)
+                expected = np.cumsum(reward[::-1])[::-1]
+                np.testing.assert_allclose(self.value(writer, length, success), expected, atol=1e-6)
+
+    def test_legacy_failure_labels_unchanged(self):
+        writer = NS(penalty_value=-1.0, reward_mode='legacy')
+        np.testing.assert_allclose(self.value(writer, 4, False), [-1, -1, -1, -1])
+        np.testing.assert_allclose(self.reward(writer, 4, False), [-.25, -.25, -.25, -1])
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -15,3 +15,8 @@ evaluation:
   seed: 7
   success_metric: "successful_episodes / completed_episodes"
   matched_initial_conditions: true
+  action_horizon: 15
+  replan_steps: 5
+  flow_sampling_steps: 10
+  ode_solver: euler
+  classifier_free_guidance: false

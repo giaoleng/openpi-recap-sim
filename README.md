@@ -40,6 +40,18 @@ https://github.com/user-attachments/assets/c0f2cece-82b4-41d0-98f2-1e90db5c2aff
 
 ### 1.2 四套件对照与消融实验结果
 
+#### 策略训练硬件与并行配置
+
+| 配置项 | 参数 |
+| :--- | :--- |
+| GPU | 4 × NVIDIA A100 80GB |
+| 总物理显存 | 320GB |
+| 并行策略 | FSDP（Fully Sharded Data Parallel） |
+| FSDP Devices | 4 |
+| Device Mesh（batch, fsdp） | (1, 4) |
+
+策略训练基于 JAX/Flax 的分片机制，将符合分片条件的大型训练状态张量沿 `fsdp` 轴分布到 4 张 GPU，降低单卡显存占用。320GB 为四卡物理显存容量之和，并非单卡可用显存。
+
 #### 实验组设计与微调方式
 
 | 实验组 | 初始化权重 | 训练数据 | 微调方式 |

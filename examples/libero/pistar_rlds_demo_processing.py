@@ -8,6 +8,7 @@ intervention 恒为 1；末帧 reward 为 1；adv_ind 恒为 positive。
 命令：python examples/libero/pistar_rlds_demo_processing.py --data_dir <RLDS目录>
 """
 
+from collections import Counter
 import pathlib
 import shutil
 
@@ -44,6 +45,32 @@ def compute_reward_labels(episode_length: int) -> np.ndarray:
     return reward_labels
 
 
+def _task_from_step(step: dict) -> str:
+    instruction = step["language_instruction"]
+    return instruction.decode() if isinstance(instruction, bytes) else str(instruction)
+
+
+def _iter_expert_episodes(raw_dataset, episodes_per_task: int | None, suite_name: str):
+    """按套件内任务语言指令限额，保持 TFDS 原始遍历顺序。"""
+    counts = Counter()
+    for episode in raw_dataset:
+        steps = list(episode["steps"].as_numpy_iterator())
+        if not steps:
+            continue
+        task = _task_from_step(steps[0])
+        if episodes_per_task is not None and counts[task] >= episodes_per_task:
+            continue
+        counts[task] += 1
+        yield steps
+    if episodes_per_task is not None:
+        if len(counts) != 10 or any(n != episodes_per_task for n in counts.values()):
+            raise ValueError(
+                f"{suite_name}: 需要10个任务、每任务{episodes_per_task}条示范；"
+                f"实际选中 {dict(counts)}。输出不完整，不应直接用于训练。"
+            )
+        print(f"{suite_name}: {len(counts)} tasks, {sum(counts.values())} episodes")
+
+
 def main(
     data_dir: str,
     *,
@@ -51,7 +78,10 @@ def main(
     output_dir: str | None = None,
     overwrite: bool = True,
     push_to_hub: bool = False,
+    episodes_per_task: int | None = None,
 ):
+    if episodes_per_task is not None and episodes_per_task <= 0:
+        raise ValueError("episodes_per_task must be positive")
     if output_dir:
         output_path = pathlib.Path(output_dir).expanduser() / repo_name
     else:
@@ -122,25 +152,17 @@ def main(
     total_frames = 0
     for raw_dataset_name in RAW_DATASET_NAMES:
         print(f"Processing {raw_dataset_name}")
-        raw_dataset = tfds.load(raw_dataset_name, data_dir=data_dir, split="train")
+        raw_dataset = tfds.load(raw_dataset_name, data_dir=data_dir, split="train", shuffle_files=False)
 
-        for episode in raw_dataset:
-            steps = list(episode["steps"].as_numpy_iterator())
+        for steps in _iter_expert_episodes(raw_dataset, episodes_per_task, raw_dataset_name):
             episode_length = len(steps)
-            if episode_length == 0:
-                continue
 
             value_labels = compute_value_labels(episode_length)
             rewards = compute_rewards(episode_length)
             reward_labels = compute_reward_labels(episode_length)
 
             for idx, step in enumerate(steps):
-                language_instruction = step["language_instruction"]
-                task = (
-                    language_instruction.decode()
-                    if isinstance(language_instruction, bytes)
-                    else str(language_instruction)
-                )
+                task = _task_from_step(step)
 
                 dataset.add_frame(
                     {

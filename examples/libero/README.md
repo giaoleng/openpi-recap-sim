@@ -48,7 +48,7 @@ python examples/libero/main.py \
   --args.num_trials_per_task 10
 ```
 
-保存自主 Rollout：
+保存自主 Rollout（以下为小规模接口示例；正式的四套件 × 30 Episode/任务采集命令见[根目录 README](../../README.md)）：
 
 ```bash
 python examples/libero/main.py \
@@ -64,5 +64,7 @@ python examples/libero/main.py \
 `adv_ind_input=positive` 是推理时送给策略的条件；新导出的自主 Rollout 可先以 `adv_ind=none` 保存，之后再使用 Value Model 计算 Advantage 并完成标注。
 
 ## 输出与评测记录
+
+回放视频保存在 `--args.video_out_path` 指定目录下，文件名为 `rollout_<suite>_task<ID>_episode<ID>_<run_id>_<success|failure>.mp4`，区分同任务的不同 Episode 和不同运行。
 
 评测时固定 Checkpoint、任务 ID、随机种子、每任务 Episode 数和成功判定方式。成功率定义为成功 Episode 数除以有效评测 Episode 总数。开启 Rollout 导出时，检查 LeRobot 数据集的 `meta/`、`data/` 与 `videos/` 目录。

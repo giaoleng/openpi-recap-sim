@@ -1,3 +1,4 @@
+# 统一评测协议；实际运行参数与有效 Episode 数以运行记录为准。
 experiment:
   name: pi05_sft_mixed_sft_recap_libero
   type: evaluation_protocol

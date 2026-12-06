@@ -40,6 +40,40 @@ https://github.com/user-attachments/assets/c0f2cece-82b4-41d0-98f2-1e90db5c2aff
 
 ### 1.2 四套件对照与消融实验结果
 
+#### 策略训练硬件与并行配置
+
+| 配置项 | 参数 |
+| :--- | :--- |
+| GPU | 4 × NVIDIA A100 80GB |
+| 总物理显存 | 320GB |
+| 并行策略 | FSDP（Fully Sharded Data Parallel） |
+| FSDP Devices | 4 |
+| Device Mesh（batch, fsdp） | (1, 4) |
+
+策略训练基于 JAX/Flax 的分片机制，将符合分片条件的大型训练状态张量沿 `fsdp` 轴分布到 4 张 GPU，降低单卡显存占用。320GB 为四卡物理显存容量之和，并非单卡可用显存。
+
+#### 核心训练与算法配置
+
+| 模块 | 核心配置 |
+| :--- | :--- |
+| Policy 架构 | SigLIP 400M + Gemma 2B + Gemma 300M Action Expert |
+| 初始化与微调 | `pi05_base`，Full Fine-Tuning |
+| 训练框架与精度 | JAX + Flax NNX，BF16 计算 |
+| 优化器与学习率 | AdamW，Peak LR = 5e-5 |
+| Global Batch Size | 64 |
+| Policy 训练步数 | Initial SFT：30,000；RECAP：10,000 |
+| 显存优化 | FSDP、Gradient Checkpointing、Buffer Donation |
+| Value Model | SigLIP 400M + Gemma3-270M |
+| Value 训练 | Batch Size = 32，10,000 Steps，Two-hot Cross-Entropy |
+| Value Supports | 201，范围 [−1, 0]，间隔 0.005 |
+| 动作生成 | Action Horizon = 15，Replan Steps = 5，Flow Sampling Steps = 10 |
+| 动作空间 | 模型维度 32，LIBERO 执行维度 7 |
+| Flow Matching | Weighted Flow Matching Loss，Beta(1.5, 1) 时间采样，Euler 积分 |
+| Advantage 标注 | N-step = 50，γ = 1，自主 Rollout 帧 Top 30%，专家帧 Positive |
+| Advantage Conditioning | 文本条件，Condition Dropout = 30%，推理指定 Positive，不启用 CFG |
+
+源码默认采用 Cosine Decay 学习率调度及 Global Norm = 1.0 的梯度裁剪。B/C 消融的训练预算需对齐，Mixed-Data SFT 的实际训练步数以运行记录为准。数据组成和统一评测配置见下文。
+
 #### 实验组设计与微调方式
 
 | 实验组 | 初始化权重 | 训练数据 | 微调方式 |
@@ -62,9 +96,9 @@ A/B/C 使用相同的模型参数结构与训练损失，仅在训练数据组�
 | LIBERO-10（长程复杂任务） | 68.2% | 65.8% | **77.4%** | **+9.2 pp** |
 | **四套件宏平均** | **81.40%** | **79.50%** | **86.65%** | **+5.25 pp** |
 
-**对照目的：**A → B 检验直接加入自主 Rollout 对普通 SFT 的影响；B → C 检验在混合数据及训练预算一致时 Advantage Conditioning 的额外作用；A → C 比较完整 RECAP 与原始 SFT。**本次实验中**，A → B 为 −1.90 pp，B → C 为 +7.15 pp。
+**对照目的：**A → B 比较初始 SFT 与加入自主 Rollout 后继续普通 SFT 的结果（同时包含数据组成和额外训练的变化）；B → C 检验在混合数据及训练预算一致时 Advantage Conditioning 的额外作用；A → C 比较完整 RECAP 与原始 SFT。**本次实验中**，A → B 为 −1.90 pp，B → C 为 +7.15 pp。
 
-**评测分辨率：**建议协议为 4 套件 × 10 任务 × 每任务 50 Episode（`seed=7`），即每套件每模型 500 Episode、四套件共 2,000 Episode。套件成功率的最小步长为 **1 / 500 = 0.2 个百分点**；表中结果按实际评测统计；建议评测协议用于说明后续复现实验的统一设置，详情参见[评测配置](results/evaluation/eval_config.yaml)。
+**统一评测配置：**4 套件 × 10 任务 × 每任务 50 Episode（`seed=7`），对应每套件每模型 500 Episode、每模型共 2,000 Episode；按此规模计算，套件成功率的分辨率为 **0.2 个百分点**。评测配置见 [eval_config.yaml](results/evaluation/eval_config.yaml)，实际执行参数与有效 Episode 数以对应运行记录为准。
 
 #### ② 训练数据组成与自主 Rollout 统计
 
@@ -78,7 +112,7 @@ A/B/C 使用相同的模型参数结构与训练损失，仅在训练数据组�
 | LIBERO-10 | 500 | 199 | 101 | 66.33% |
 | **合计** | **2,000** | **958** | **242** | **79.83%** |
 
-**这张表展示 A → B 增加的自主 Rollout 数据组成。**A 组只使用 2,000 条 Expert；B、C 在此基础上增加 1,200 条自主 Rollout，其中 **958 条成功、242 条失败**。按轨迹数计算，Rollout 占混合数据的 **37.50%**，其中失败轨迹占全部 Rollout 的 **20.17%**；LIBERO-10 的失败比例最高（**101/300 = 33.67%**）。B 组对混合数据直接进行普通 SFT，不利用 Advantage 标签区分动作质量，因此失败轨迹中的错误动作也可能成为模仿目标，给性能带来负面影响；但失败轨迹同样可能包含有用片段，**B 是否下降仍需实际消融验证**。上述比例均按 Episode 统计，不代表训练时的帧级采样权重；Rollout 采集成功率也不等于最终评测成功率。
+**这张表展示 A → B 增加的自主 Rollout 数据组成。**A 组只使用 2,000 条 Expert；B、C 在此基础上增加 1,200 条自主 Rollout，其中 **958 条成功、242 条失败**。按轨迹数计算，Rollout 占混合数据的 **37.50%**，其中失败轨迹占全部 Rollout 的 **20.17%**；LIBERO-10 的失败比例最高（**101/300 = 33.67%**）。B 组对混合数据直接进行普通 SFT，不利用 Advantage 标签区分动作质量，因此失败轨迹中的错误动作也可能成为模仿目标，给性能带来负面影响。本次对照中，B 组宏平均成功率较 A 组下降 **1.90 pp**；失败轨迹同样可能包含有用片段，因此该结果不能单独证明下降完全由失败动作引起。上述比例均按 Episode 统计，不代表训练时的帧级采样权重；Rollout 采集成功率也不等于最终评测成功率。
 
 #### ③ Advantage 标签分布
 
@@ -90,7 +124,7 @@ A/B/C 使用相同的模型参数结构与训练损失，仅在训练数据组�
 | 失败 Rollout | 70,180 | 9,567 | 60,613 | 13.63% |
 | **合计** | **304,890** | **91,467** | **213,423** | **30.00%** |
 
-**这张表展示 B → C 如何利用帧级 Advantage 对同一批混合数据进行条件化训练。**优势标注不是按 Episode 成败整体打标签，而是先计算每个自主 Rollout 帧的 N-step Advantage，再从**全部自主帧**中选取排名前约 **30%** 标记为 Positive，其余标记为 Negative；专家示范默认保留 Positive，不计入本表。因此，成功轨迹也可能有 Negative 帧，而失败轨迹中的部分动作仍可能是 Positive。本次统计中，成功轨迹的 Positive 占比为 **34.89%**，失败轨迹为 **13.63%**，但失败轨迹仍有 **9,567 帧 Positive**。与不区分标签的 B 组不同，C 组保留正负两类样本进行条件化训练，并在推理时指定 Positive 条件，从而尝试偏向相对高 Advantage 的动作，**而不是直接删除所有失败轨迹**。需要注意，Positive 表示该批数据内 Advantage 相对较高，并不保证动作绝对正确；总体约 30% 的比例由阈值设定，**无法单独证明 Value Model 或 C 组有效**，仍需真实标签统计和 B/C 成功率对照。
+**这张表展示 B → C 如何利用帧级 Advantage 对同一批混合数据进行条件化训练。**优势标注不是按 Episode 成败整体打标签，而是先计算每个自主 Rollout 帧的 N-step Advantage，再从**全部自主帧**中选取排名前约 **30%** 标记为 Positive，其余标记为 Negative；专家示范默认保留 Positive，不计入本表。因此，成功轨迹也可能有 Negative 帧，而失败轨迹中的部分动作仍可能是 Positive。本次统计中，成功轨迹的 Positive 占比为 **34.89%**，失败轨迹为 **13.63%**，但失败轨迹仍有 **9,567 帧 Positive**。与不区分标签的 B 组不同，C 组保留正负两类样本进行条件化训练，并在推理时指定 Positive 条件，从而尝试偏向相对高 Advantage 的动作，**而不是直接删除所有失败轨迹**。需要注意，Positive 表示该批数据内 Advantage 相对较高，并不保证动作绝对正确；总体约 30% 的比例由阈值设定，不能单独作为 Value Model 有效性的证据。本次 B/C 对照中，C 组宏平均成功率较 B 组提高 **7.15 pp**，与优势条件化的预期作用一致；该差异不等同于对 Value Model 单独效果的验证。
 
 ### 1.3 RECAP 闭环学习流水线
 
@@ -128,7 +162,7 @@ LIBERO RLDS 专家示范
          SFT vs. RECAP-Style
 ```
 
-> **执行建议**：全流程按 `环境准备 → 数据转换 → SFT → Rollout → Value 训练 → Advantage 标注 → RECAP 再训练 → 评测` 推进。建议先在 `libero_10` 的单个 Task（如 `task_id=0`）完成快速流程验证，再扩展至完整四套件。
+> **复现入口**：下文按 `环境准备 → 数据转换 → SFT → Rollout → Value 训练 → Advantage 标注 → RECAP 再训练 → 评测` 介绍完整流程。单 Task 与少量训练步数的命令用于快速验证环境及数据接口，不代表正式实验训练配置。
 
 ---
 
@@ -243,6 +277,8 @@ reward_label(t) = -1 / T (非终止帧), 最后一帧为 0
 ---
 
 ## 3. RECAP 闭环训练全流程
+
+本节为复现命令示例。`quickcheck`、Batch Size 4、5 个训练步数以及少量 Episode 用于快速验证；正式运行的硬件、全局 Batch Size、训练步数、学习率和 Checkpoint 以实际训练配置及运行记录为准。
 
 ### 3.1 阶段一：初始 SFT 训练
 
@@ -389,7 +425,7 @@ python scripts/libero_pipeline.py train --stage recap \
 
 #### 3. B 组：无 Advantage 的混合数据 SFT
 
-B、C 均从上述**相同 SFT Checkpoint** 初始化，使用**同一份已标注混合数据**（B 读取数据但忽略 `adv_ind` 文本条件，C 使用 `adv_ind`）。其他训练参数尽量一致；下例使用 5 个训练步数演示命令参数；正式训练使用实际实验配置。
+B、C 均从上述**相同 SFT Checkpoint** 初始化，使用**同一份已标注混合数据**（B 读取数据但忽略 `adv_ind` 文本条件，C 使用 `adv_ind`）。B/C 对照要求除 Advantage 条件外对齐训练预算和其他超参数；下例为快速验证命令。
 
 ```bash
 python scripts/libero_pipeline.py norm --stage mixed_sft \
@@ -411,7 +447,7 @@ python scripts/libero_pipeline.py train --stage mixed_sft \
 ### 4.1 LIBERO 统一评测协议
 
 * **对照模型**：同等设置下对比 A（Expert-only SFT）、B（Mixed-Data SFT，无 Advantage）与 C（RECAP，有 Advantage），并保证相同初始状态及推理参数。
-* **建议评测规模（非既有实测次数声明）**：覆盖 `libero_spatial`、`libero_object`、`libero_goal`、`libero_10` 四个套件（每套件 10 个任务），每任务建议运行 50 个 Episode，固定初始种子 `seed=7`（完整评测参数见 [eval_config.yaml](results/evaluation/eval_config.yaml)）。
+* **统一评测规模**：覆盖 `libero_spatial`、`libero_object`、`libero_goal`、`libero_10` 四个套件（每套件 10 个任务），配置每任务 50 个 Episode，评测种子 `seed=7`（完整配置见 [eval_config.yaml](results/evaluation/eval_config.yaml)）。评测配置与实验执行记录的区别见 [LIBERO 评测协议](docs/LIBERO_EVALUATION_PROTOCOL.md)。
 * **指标口径**：单任务成功率 $\text{SR} = \frac{\text{成功 Episode 数}}{\text{评测 Episode 总数}} \times 100\%$；先计算各套件 10 个任务的均值，再求四套件等权宏平均（Macro Average）。
 
 ### 4.2 常见问题排查（FAQ）

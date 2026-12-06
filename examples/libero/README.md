@@ -55,10 +55,10 @@ python examples/libero/main.py \
   --args.adv_ind_input positive \
   --args.task_suite_name libero_10 \
   --args.num_trials_per_task 5 \
-  --args.save_lerobot_rollout true \
+  --args.save-lerobot-rollout \
   --args.rollout_output_dir outputs/libero_rollouts \
   --args.rollout_repo_id libero_rollout_round1 \
-  --args.rollout_overwrite true
+  --args.rollout-overwrite
 ```
 
 `adv_ind_input=positive` 是推理时送给策略的条件；新导出的自主 Rollout 可先以 `adv_ind=none` 保存，之后再使用 Value Model 计算 Advantage 并完成标注。

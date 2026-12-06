@@ -61,7 +61,7 @@ https://github.com/user-attachments/assets/c0f2cece-82b4-41d0-98f2-1e90db5c2aff
 | 训练框架与精度 | JAX + Flax NNX，BF16 计算 |
 | 优化器与学习率 | AdamW，Peak LR = 5e-5 |
 | Global Batch Size | 64 |
-| Policy 训练步数 | Initial SFT：30,000；RECAP：10,000 |
+| Policy 训练步数 | A：30,000；B：10,000；C：10,000（B/C 从同一 A Checkpoint 初始化） |
 | 显存优化 | FSDP、Gradient Checkpointing、Buffer Donation |
 | Value Model | SigLIP 400M + Gemma3-270M |
 | Value 训练 | Batch Size = 32，10,000 Steps，Two-hot Cross-Entropy |
@@ -72,7 +72,7 @@ https://github.com/user-attachments/assets/c0f2cece-82b4-41d0-98f2-1e90db5c2aff
 | Advantage 标注 | N-step = 50，γ = 1，自主 Rollout 帧 Top 30%，专家帧 Positive |
 | Advantage Conditioning | 文本条件，Condition Dropout = 30%，推理指定 Positive，不启用 CFG |
 
-源码默认采用 Cosine Decay 学习率调度及 Global Norm = 1.0 的梯度裁剪。B/C 消融的训练预算需对齐，Mixed-Data SFT 的实际训练步数以运行记录为准。数据组成和统一评测配置见下文。
+源码默认采用 Cosine Decay 学习率调度及 Global Norm = 1.0 的梯度裁剪。B/C 采用相同的 10,000 步后训练预算。数据组成和统一评测配置见下文。当前 LIBERO 入口默认关闭离散本体状态 Token；三组训练、部署需使用同一状态输入配置。
 
 #### 实验组设计与微调方式
 
@@ -278,11 +278,11 @@ reward_label(t) = -1 / T (非终止帧), 最后一帧为 0
 
 ## 3. RECAP 闭环训练全流程
 
-本节为复现命令示例。`quickcheck`、Batch Size 4、5 个训练步数以及少量 Episode 用于快速验证；正式运行的硬件、全局 Batch Size、训练步数、学习率和 Checkpoint 以实际训练配置及运行记录为准。
+本节提供正式规模的训练命令和单独的 Dry-run 示例。学习率峰值固定为 5e-5；下列 `${POLICY_WARMUP_STEPS:-1000}` 与 `${POLICY_SAVE_INTERVAL:-2000}` 为复现示例参数，可按原始运行配置覆盖。训练与部署统一使用 `--no-discrete-state-input`（源码默认）；若实验开启本体状态 Token，需在所有阶段统一改为 `--discrete-state-input`，并重新训练，不应仅修改推理。
 
 ### 3.1 阶段一：初始 SFT 训练
 
-统一通过 **`scripts/libero_pipeline.py`** 入口执行训练（运行时通过命令行覆盖数据集与权重配置，无需修改训练配置文件）。以下示例中的 `--batch-size 4 --num-train-steps 5` 为快速验证训练流程的参数，正式训练请按需调大步数：
+统一通过 **`scripts/libero_pipeline.py`** 入口执行训练（运行时通过命令行覆盖数据集与权重配置，无需修改训练配置文件）。Dry-run 用于检查参数，正式训练使用表中的 Batch Size 和步数：
 
 ```bash
 cd "$PROJECT_ROOT"
@@ -306,8 +306,10 @@ python scripts/libero_pipeline.py norm --stage sft \
 XLA_PYTHON_CLIENT_PREALLOCATE=false \
 python scripts/libero_pipeline.py train --stage sft \
   --dataset-root "$SFT_DATA_ROOT" --repo-id "$SFT_REPO_ID" \
-  --init-checkpoint "$PI05_BASE" --exp-name sft_quickcheck \
-  --batch-size 4 --num-train-steps 5 --save-interval 5
+  --init-checkpoint "$PI05_BASE" --exp-name sft_formal \
+  --batch-size 64 --num-train-steps 30000 --fsdp-devices 4 \
+  --warmup-steps "${POLICY_WARMUP_STEPS:-1000}" --save-interval "${POLICY_SAVE_INTERVAL:-2000}" \
+  --no-discrete-state-input
 ```
 
 ### 3.2 阶段二：策略服务与自主 Rollout 采集
@@ -321,7 +323,7 @@ export SFT_CKPT_DIR="/path/to/sft_checkpoints/step_xxxxx"
 python scripts/libero_pipeline.py serve --stage sft \
   --repo-id "$SFT_REPO_ID" \
   --checkpoint "$SFT_CKPT_DIR" \
-  --port 8000
+  --no-discrete-state-input --port 8000
 ```
 
 #### 2. 连接 LIBERO 客户端执行评测与 Rollout 采集（终端 2：仿真环境 `.venv-libero`）
@@ -360,19 +362,19 @@ python examples/libero/main.py \
 source "$PROJECT_ROOT/.venv/bin/activate"
 
 # 1. 合并专家 Demo 与自主 Rollout 数据集
-python scripts/merge_datasets.py \\
-  --sources \\
-    "$WORK_ROOT/lerobot_datasets/libero_demo" \\
-    "$WORK_ROOT/lerobot_datasets/libero_rollout_round1" \\
+python scripts/merge_datasets.py \
+  --sources \
+    "$WORK_ROOT/lerobot_datasets/libero_demo" \
+    "$WORK_ROOT/lerobot_datasets/libero_rollout_round1" \
   --output "$WORK_ROOT/lerobot_datasets/libero_mixed_round1"
 
 # 2. 训练 VLM Value Model（用于后续优势估计，不作为仿真成功判定器）
 python scripts/train_value.py \
   --data_dir "$WORK_ROOT/lerobot_datasets/libero_mixed_round1" \
   --checkpoint_dir "$WORK_ROOT/checkpoints/value_model/round1" \
-  --batch_size 4 \
-  --num_train_steps 5 \
-  --save_interval 5 \
+  --batch_size 32 \
+  --num_train_steps 10000 \
+  --save_interval 1000 \
   --val_interval 0 \
   --wandb_mode disabled \
   --load_pretrained \
@@ -386,6 +388,8 @@ python scripts/train_value.py \
 利用训练好的 Value Model 估计轨迹状态价值 $V_t$，结合 `reward_label` 计算前瞻 $N$ 步优势值（边界截断处理以脚本实现为准）：
 
 $$A_t = \sum_{k=0}^{N-1} r_{t+k} + V_{t+N} - V_t$$
+
+历史实验使用 `legacy` Rollout 奖励约定：失败帧价值标签为 −1，但非终止帧奖励为 −1/T、终止帧为 −1，因此失败标签为启发式监督，非严格累计回报。新实验可在采集时指定 `--args.rollout_reward_mode consistent`，使失败轨迹非终止奖励为 0、终止奖励为 −1；该模式需使用新数据集并重新训练 Value 与策略，不改变上文历史实验结果。
 
 随后按 Advantage 分位数（如 `--top_percent 30`）将 Rollout 样本划分为 `positive` / `negative`，专家示范帧保持 `positive`。**由于标注脚本会原地修改数据集，执行前务必先完整备份：**
 
@@ -419,13 +423,15 @@ python scripts/libero_pipeline.py norm --stage recap \
 XLA_PYTHON_CLIENT_PREALLOCATE=false \
 python scripts/libero_pipeline.py train --stage recap \
   --dataset-root "$RECAP_DATA_ROOT" --repo-id "$RECAP_REPO_ID" \
-  --init-checkpoint "$SFT_CKPT_DIR" --exp-name recap_quickcheck \
-  --batch-size 4 --num-train-steps 5 --save-interval 5
+  --init-checkpoint "$SFT_CKPT_DIR" --exp-name recap_formal \
+  --batch-size 64 --num-train-steps 10000 --fsdp-devices 4 \
+  --warmup-steps "${POLICY_WARMUP_STEPS:-1000}" --save-interval "${POLICY_SAVE_INTERVAL:-2000}" \
+  --no-discrete-state-input
 ```
 
 #### 3. B 组：无 Advantage 的混合数据 SFT
 
-B、C 均从上述**相同 SFT Checkpoint** 初始化，使用**同一份已标注混合数据**（B 读取数据但忽略 `adv_ind` 文本条件，C 使用 `adv_ind`）。B/C 对照要求除 Advantage 条件外对齐训练预算和其他超参数；下例为快速验证命令。
+B、C 均从上述**相同 SFT Checkpoint** 初始化，使用**同一份已标注混合数据**（B 读取数据但忽略 `adv_ind` 文本条件，C 使用 `adv_ind`）。B/C 均训练 10,000 步，除 Advantage 条件外对齐训练预算和其他超参数。
 
 ```bash
 python scripts/libero_pipeline.py norm --stage mixed_sft \
@@ -434,11 +440,13 @@ python scripts/libero_pipeline.py norm --stage mixed_sft \
 XLA_PYTHON_CLIENT_PREALLOCATE=false \
 python scripts/libero_pipeline.py train --stage mixed_sft \
   --dataset-root "$RECAP_DATA_ROOT" --repo-id "$RECAP_REPO_ID" \
-  --init-checkpoint "$SFT_CKPT_DIR" --exp-name mixed_sft_quickcheck \
-  --batch-size 4 --num-train-steps 5 --save-interval 5
+  --init-checkpoint "$SFT_CKPT_DIR" --exp-name mixed_sft_formal \
+  --batch-size 64 --num-train-steps 10000 --fsdp-devices 4 \
+  --warmup-steps "${POLICY_WARMUP_STEPS:-1000}" --save-interval "${POLICY_SAVE_INTERVAL:-2000}" \
+  --no-discrete-state-input
 ```
 
-**推理条件：**A/B 启动策略服务时分别指定 `--stage sft`/`--stage mixed_sft`，LIBERO 客户端**不传** `--args.adv_ind_input`；C 使用 `--stage recap`，客户端传入 `--args.adv_ind_input positive`。三组均未额外启用 Guidance β 推理扩展。
+**推理条件：**三组均使用相同的状态输入设置、Action Horizon=15、Replan Steps=5、Flow Sampling Steps=10 与 Euler 积分。A/B 启动策略服务时分别指定 `--stage sft`/`--stage mixed_sft`，LIBERO 客户端**不传** `--args.adv_ind_input`；C 使用 `--stage recap`，客户端传入 `--args.adv_ind_input positive`。三组均未额外启用 Guidance β 推理扩展。
 
 ---
 

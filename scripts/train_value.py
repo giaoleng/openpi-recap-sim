@@ -228,7 +228,7 @@ def _wandb_sanitize_config(config: dict) -> dict:
 class TrainState(flax.struct.PyTreeNode):
     step: int
     params: nnx.State
-    model_def: nnx.GraphDef
+    model_def: nnx.GraphDef = flax.struct.field(pytree_node=False)
     opt_state: optax.OptState
     ema_params: nnx.State | None = None  
 
@@ -510,7 +510,7 @@ def main():
     parser.add_argument("--seed", type=int, default=42, help="随机种子")
     parser.add_argument("--gemma_variant", type=str, default="gemma3_270m", help="Gemma 变体")
     parser.add_argument("--siglip_variant", type=str, default="So400m/14", help="SigLIP 变体")
-    parser.add_argument("--fsdp_devices", type=int, default=1, help="FSDP设备数量，>1启用模型并行")
+    parser.add_argument("--fsdp_devices", type=int, default=None, help="FSDP设备数量；默认使用所有设备，1表示参数复制")
     parser.add_argument("--load_pretrained", action="store_true", help="加载 PaliGemma 预训练权重")
     parser.add_argument("--resume_from_checkpoint", type=str, default=None, help="从指定checkpoint恢复训练（例如：step_00001000）")
     parser.add_argument("--pyarrow_num_threads", type=int, default=0, help="PyArrow 读取并行线程数，0表示不设置")
@@ -558,14 +558,16 @@ def main():
     # π0风格多GPU配置 - 自动使用所有可用GPU
     available_devices = jax.device_count()
     # 如果用户没有指定fsdp_devices，自动使用所有GPU
-    if args.fsdp_devices == 1 and available_devices > 1:
+    if args.fsdp_devices is None:
         args.fsdp_devices = available_devices
         logging.info(console.info(f"自动调整：使用所有 {available_devices} 个GPU进行FSDP"))
     
     logging.info(console.info(f"可用设备数: {available_devices}, FSDP设备数: {args.fsdp_devices}"))
-    if available_devices % args.fsdp_devices != 0:
+    if args.fsdp_devices <= 0 or available_devices % args.fsdp_devices != 0:
         raise ValueError(f"设备数 {available_devices} 必须能被FSDP设备数 {args.fsdp_devices} 整除")
     
+    if args.batch_size % available_devices != 0:
+        raise ValueError(f"全局 batch_size={args.batch_size} 必须能被设备数 {available_devices} 整除")
     mesh = sharding.make_mesh(num_fsdp_devices=args.fsdp_devices)
     logging.info(console.info(f"Mesh形状: {mesh.shape}, 轴: {mesh.axis_names}"))
     
@@ -726,76 +728,33 @@ def main():
         train_state = load_checkpoint(checkpoint_path, train_state)
         logging.info(console.info(f"从 step {train_state.step} 继续训练"))
 
-    # 将模型参数分片到多GPU
-    if args.fsdp_devices > 1:
-        logging.info("\033[1;36m应用FSDP分片到模型参数...\033[0m")
-        with sharding.set_mesh(mesh):
-            train_state = jax.tree.map(
-                lambda x: sharding.apply_fsdp_sharding(mesh, x) if hasattr(x, 'shape') else x,
-                train_state,
-                is_leaf=lambda x: hasattr(x, 'shape')
-            )
-        logging.info("\033[1;32mFSDP分片完成\033[0m")
-    else:
-        # 单卡：复制到所有设备
-        train_state = jax.tree.map(
-            lambda x: jax.device_put(x, replicated_sharding), 
-            train_state,
-            is_leaf=lambda x: hasattr(x, 'shape')
-        )
+    # 参数、优化器状态及 EMA 共用训练状态分片树；GraphDef 是静态元数据。
+    train_state = train_state.replace(step=jnp.asarray(train_state.step, dtype=jnp.int32))
+    state_sharding = sharding.fsdp_sharding(train_state, mesh, log=True)
+    train_state = jax.device_put(train_state, state_sharding)
 
     @functools.partial(
         jax.jit,
-        in_shardings=(
-            replicated_sharding,  # params
-            replicated_sharding,  # model_def
-            replicated_sharding,  # opt_state
-            replicated_sharding,  # ema_params
-            replicated_sharding,  # step
-            replicated_sharding,  # rng
-            data_sharding,        # observation
-            data_sharding,        # target
-        ),
-        out_shardings=(
-            replicated_sharding,  # new_params
-            replicated_sharding,  # new_model_def
-            replicated_sharding,  # new_opt_state
-            replicated_sharding,  # new_ema_params
-            replicated_sharding,  # new_step
-            replicated_sharding,  # info
-        ),
-        # 移除donate_argnums，避免缓冲区重复使用错误
+        in_shardings=(state_sharding, replicated_sharding, data_sharding, data_sharding),
+        out_shardings=(state_sharding, replicated_sharding),
     )
-    def jit_train_step(params, model_def, opt_state, ema_params, step, rng, observation, target):
-        state = TrainState(
-            step=step, 
-            params=params, 
-            model_def=model_def, 
-            opt_state=opt_state,
-            ema_params=ema_params
-        )
-        new_state, info = train_step(state, tx, rng, observation, target, freeze_mode=args.freeze_mode)
-        return new_state.params, new_state.model_def, new_state.opt_state, new_state.ema_params, new_state.step, info
+    def jit_train_step(state, rng, observation, target):
+        return train_step(state, tx, rng, observation, target, freeze_mode=args.freeze_mode)
 
     @functools.partial(
         jax.jit,
-        in_shardings=(
-            replicated_sharding,  # params
-            replicated_sharding,  # model_def
-            replicated_sharding,  # rng
-            data_sharding,        # observation
-            data_sharding,        # target
-        ),
+        in_shardings=(state_sharding, replicated_sharding, data_sharding, data_sharding),
         out_shardings=replicated_sharding,
     )
-    def jit_eval_step(params, model_def, rng, observation, target):
-        return eval_step(params, model_def, rng, observation, target)
+    def jit_eval_step(state, rng, observation, target):
+        params = state.ema_params if state.ema_params is not None else state.params
+        return eval_step(params, state.model_def, rng, observation, target)
 
     checkpoint_dir = Path(args.checkpoint_dir).resolve()  # 确保绝对路径
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
 
     # 从恢复的步数开始训练
-    start_step = train_state.step
+    start_step = int(train_state.step)
     total_steps = args.num_train_steps
     pbar = tqdm.tqdm(
         range(start_step, total_steps),
@@ -831,16 +790,8 @@ def main():
     logging.info("\033[1;36mJIT编译预热...\033[0m")
     observation, value = prefetch_batches[0]
     with sharding.set_mesh(mesh):
-        _ = jit_train_step(
-            train_state.params,
-            train_state.model_def,
-            train_state.opt_state,
-            train_state.ema_params,
-            train_state.step,
-            train_rng,
-            observation,
-            value,
-        )
+        # 只编译，不执行或丢弃一次训练更新。
+        jit_train_step.lower(train_state, train_rng, observation, value).compile()
     logging.info("\033[1;32mJIT编译完成，开始训练...\033[0m")
     
     # 重新初始化数据迭代器
@@ -851,7 +802,6 @@ def main():
         if val_loader is None:
             return
 
-        params_for_eval = train_state.ema_params if train_state.ema_params is not None else train_state.params
         val_losses: list[float] = []
         val_iter = iter(val_loader)
 
@@ -860,13 +810,7 @@ def main():
             val_observation, val_value = next(val_iter)
             eval_rng = jax.random.fold_in(train_rng, step * 10_000 + val_batch_idx)
             with sharding.set_mesh(mesh):
-                val_loss = jit_eval_step(
-                    params_for_eval,
-                    train_state.model_def,
-                    eval_rng,
-                    val_observation,
-                    val_value,
-                )
+                val_loss = jit_eval_step(train_state, eval_rng, val_observation, val_value)
             val_losses.append(float(jax.device_get(val_loss)))
 
         mean_val_loss = float(np.mean(val_losses))
@@ -892,23 +836,7 @@ def main():
                 data_iter = iter(data_loader)
                 observation, value = next(data_iter)
         with sharding.set_mesh(mesh):
-            new_params, new_model_def, new_opt_state, new_ema_params, new_step, info = jit_train_step(
-                train_state.params,
-                train_state.model_def,
-                train_state.opt_state,
-                train_state.ema_params,
-                train_state.step,
-                train_rng,
-                observation,
-                value,
-            )
-            train_state = TrainState(
-                step=new_step,
-                params=new_params,
-                model_def=new_model_def,
-                opt_state=new_opt_state,
-                ema_params=new_ema_params,
-            )
+            train_state, info = jit_train_step(train_state, train_rng, observation, value)
 
         infos.append(info)
         completed_step = int(train_state.step)

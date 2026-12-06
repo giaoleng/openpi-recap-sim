@@ -52,6 +52,28 @@ https://github.com/user-attachments/assets/c0f2cece-82b4-41d0-98f2-1e90db5c2aff
 
 策略训练基于 JAX/Flax 的分片机制，将符合分片条件的大型训练状态张量沿 `fsdp` 轴分布到 4 张 GPU，降低单卡显存占用。320GB 为四卡物理显存容量之和，并非单卡可用显存。
 
+#### 核心训练与算法配置
+
+| 模块 | 核心配置 |
+| :--- | :--- |
+| Policy 架构 | SigLIP 400M + Gemma 2B + Gemma 300M Action Expert |
+| 初始化与微调 | `pi05_base`，Full Fine-Tuning |
+| 训练框架与精度 | JAX + Flax NNX，BF16 计算 |
+| 优化器与学习率 | AdamW，Peak LR = 5e-5 |
+| Global Batch Size | 64 |
+| Policy 训练步数 | Initial SFT：30,000；RECAP：10,000 |
+| 显存优化 | FSDP、Gradient Checkpointing、Buffer Donation |
+| Value Model | SigLIP 400M + Gemma3-270M |
+| Value 训练 | Batch Size = 32，10,000 Steps，Two-hot Cross-Entropy |
+| Value Supports | 201，范围 [−1, 0]，间隔 0.005 |
+| 动作生成 | Action Horizon = 15，Replan Steps = 5，Flow Sampling Steps = 10 |
+| 动作空间 | 模型维度 32，LIBERO 执行维度 7 |
+| Flow Matching | Weighted Flow Matching Loss，Beta(1.5, 1) 时间采样，Euler 积分 |
+| Advantage 标注 | N-step = 50，γ = 1，自主 Rollout 帧 Top 30%，专家帧 Positive |
+| Advantage Conditioning | 文本条件，Condition Dropout = 30%，推理指定 Positive，不启用 CFG |
+
+源码默认采用 Cosine Decay 学习率调度及 Global Norm = 1.0 的梯度裁剪。B/C 消融的训练预算需对齐，Mixed-Data SFT 的实际训练步数以运行记录为准。数据组成和统一评测配置见下文。
+
 #### 实验组设计与微调方式
 
 | 实验组 | 初始化权重 | 训练数据 | 微调方式 |

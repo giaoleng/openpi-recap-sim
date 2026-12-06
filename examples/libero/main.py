@@ -32,6 +32,7 @@ import math
 import pathlib
 import shutil
 from typing import Optional
+import uuid
 
 import imageio
 from libero.libero import benchmark
@@ -271,6 +272,14 @@ class LiberoRolloutLeRobotWriter:
         return reward_labels
 
 
+def _rollout_video_path(output_dir: str, suite: str, task_id: int, episode_idx: int,
+                        run_id: str, success: bool) -> pathlib.Path:
+    suffix = "success" if success else "failure"
+    return pathlib.Path(output_dir) / (
+        f"rollout_{suite}_task{task_id:02d}_episode{episode_idx:03d}_{run_id}_{suffix}.mp4"
+    )
+
+
 def eval_libero(args: Args) -> None:
     if args.debug_raw_obs_only:
         _debug_libero_raw_obs(args)
@@ -286,6 +295,8 @@ def eval_libero(args: Args) -> None:
     logging.info(f"Task suite: {args.task_suite_name}")
 
     pathlib.Path(args.video_out_path).mkdir(parents=True, exist_ok=True)
+    video_run_id = uuid.uuid4().hex
+    logging.info(f"Replay video run ID: {video_run_id}")
 
     if args.task_suite_name == "libero_spatial":
         max_steps = 280  # longest training demo has 193 steps; allow longer rollouts
@@ -431,11 +442,10 @@ def eval_libero(args: Args) -> None:
             total_episodes += 1
 
             # Save a replay video of the episode
-            suffix = "success" if done else "failure"
-            task_segment = task_description.replace(" ", "_")
             if replay_images:
                 imageio.mimwrite(
-                    pathlib.Path(args.video_out_path) / f"rollout_{task_segment}_{suffix}.mp4",
+                    _rollout_video_path(args.video_out_path, args.task_suite_name, task_id,
+                                        episode_idx, video_run_id, done),
                     [np.asarray(x) for x in replay_images],
                     fps=10,
                 )

@@ -203,5 +203,48 @@ class RolloutRewardContracts(unittest.TestCase):
         np.testing.assert_allclose(self.reward(writer, 4, False), [-.25, -.25, -.25, -1])
 
 
+class ExpertSamplingContracts(unittest.TestCase):
+    def setUp(self):
+        from collections import Counter
+        path = 'examples/libero/pistar_rlds_demo_processing.py'
+        task = load_function(path, '_task_from_step', {})
+        self.select = load_function(path, '_iter_expert_episodes',
+                                    {'Counter': Counter, '_task_from_step': task})
+
+    @staticmethod
+    def episode(task):
+        return {'steps': NS(as_numpy_iterator=lambda: iter(
+            [{'language_instruction': task.encode()}]))}
+
+    def test_per_task_cap_preserves_order(self):
+        raw = [self.episode(f'task_{t}') for _ in range(3) for t in range(10)]
+        selected = list(self.select(raw, 2, 'libero_spatial'))
+        self.assertEqual(len(selected), 20)
+        self.assertEqual([s[0]['language_instruction'] for s in selected],
+                         [f'task_{t}'.encode() for _ in range(2) for t in range(10)])
+
+    def test_incomplete_suite_rejected(self):
+        raw = [self.episode(f'task_{t}') for t in range(9)]
+        with self.assertRaises(ValueError):
+            list(self.select(raw, 1, 'libero_spatial'))
+
+    def test_unlimited_conversion_unchanged(self):
+        raw = [self.episode('task_0') for _ in range(3)]
+        self.assertEqual(len(list(self.select(raw, None, 'libero_spatial'))), 3)
+
+
+class ReplayVideoNaming(unittest.TestCase):
+    def test_unique_per_episode_task_suite_and_run(self):
+        import pathlib
+        path = load_function('examples/libero/main.py', '_rollout_video_path',
+                             {'pathlib': pathlib})
+        base = path('/videos', 'libero_10', 0, 0, 'run_a', True)
+        self.assertEqual(base.name, 'rollout_libero_10_task00_episode000_run_a_success.mp4')
+        self.assertNotEqual(base, path('/videos', 'libero_10', 0, 1, 'run_a', True))
+        self.assertNotEqual(base, path('/videos', 'libero_10', 1, 0, 'run_a', True))
+        self.assertNotEqual(base, path('/videos', 'libero_goal', 0, 0, 'run_a', True))
+        self.assertNotEqual(base, path('/videos', 'libero_10', 0, 0, 'run_b', True))
+
+
 if __name__ == '__main__':
     unittest.main()

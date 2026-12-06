@@ -225,7 +225,7 @@ export PYOPENGL_PLATFORM=egl
 
 ```bash
 python examples/libero/main.py \
-  --args.debug_raw_obs_only true \
+  --args.debug-raw-obs-only \
   --args.debug_task_id 0 \
   --args.debug_num_steps 5
 ```
@@ -241,14 +241,16 @@ source "$PROJECT_ROOT/.venv/bin/activate"
 python examples/libero/pistar_rlds_demo_processing.py \
   --data_dir "$WORK_ROOT/raw_libero_rlds" \
   --output_dir "$WORK_ROOT/lerobot_datasets" \
-  --repo_name libero_demo
+  --repo_name libero_demo \
+  --episodes-per-task 50 \
+  --no-overwrite
 
 # 检查生成的元数据与分片文件
 ls "$WORK_ROOT/lerobot_datasets/libero_demo"
 find "$WORK_ROOT/lerobot_datasets/libero_demo/meta" -maxdepth 1 -type f
 ```
 
-> **注意**：转换脚本默认开启 `--overwrite=true`，会覆盖同名输出目录；各任务实际转换的 Episode 数量以终端日志为准。
+> **正式数据规模**：按每套件内的任务语言指令确定性选取前50条非空示范，要求每套件10个任务且每任务达到50条，共2,000条。上例禁止覆盖现有数据；如需重新转换，请使用新输出目录或明确指定覆盖。
 
 #### 2. 核心数据字段与初始标签规则
 
@@ -333,7 +335,7 @@ source "$PROJECT_ROOT/.venv-libero/bin/activate"
 export PYTHONPATH="$PROJECT_ROOT/third_party/libero:$PYTHONPATH"
 export MUJOCO_GL=egl
 
-# 初始 SFT 闭环评测
+# 初始 SFT 单任务快速检查（非正式采集）
 python examples/libero/main.py \
   --args.host 127.0.0.1 \
   --args.port 8000 \
@@ -342,17 +344,33 @@ python examples/libero/main.py \
   --args.num_trials_per_task 5 \
   --args.seed 7
 
-# 开启 LeRobot 格式保存，采集策略自主 Rollout（包含成功与失败轨迹）
-python examples/libero/main.py \
-  --args.host 127.0.0.1 \
-  --args.port 8000 \
-  --args.task_suite_name libero_10 \
-  --args.task_ids 0 \
-  --args.num_trials_per_task 10 \
-  --args.save_lerobot_rollout true \
-  --args.rollout_output_dir "$WORK_ROOT/lerobot_datasets" \
-  --args.rollout_repo_id libero_rollout_round1
+# 正式自主采集：4 套件 × 10 任务 × 30 Episode，包含成功与失败轨迹
+# 每个套件使用新数据集目录，避免重复追加；A 组不输入 Advantage 条件。
+(
+  set -e
+  for suite in libero_spatial libero_object libero_goal libero_10; do
+    test ! -e "$WORK_ROOT/lerobot_datasets/libero_rollout_round1_${suite}" || {
+      echo "Rollout 数据集已存在：${suite}，请更换目录后再采集。" >&2
+      exit 1
+    }
+  done
+  for suite in libero_spatial libero_object libero_goal libero_10; do
+    python examples/libero/main.py \
+      --args.host 127.0.0.1 \
+      --args.port 8000 \
+      --args.task_suite_name "$suite" \
+      --args.num_trials_per_task 30 \
+      --args.seed 7 \
+      --args.save-lerobot-rollout \
+      --args.rollout_reward_mode legacy \
+      --args.rollout_output_dir "$WORK_ROOT/lerobot_datasets" \
+      --args.rollout_repo_id "libero_rollout_round1_${suite}" \
+      --args.video_out_path "$WORK_ROOT/videos/rollout_round1"
+  done
+)
 ```
+
+采集结束后核对各套件数据集 `meta/info.json` 与 `meta/episodes.jsonl`：每套件应有300条轨迹，且每任务30条；四套件合计1,200条。若数据不完整，先补齐对应任务再合并。视频文件名包含套件、任务 ID、Episode ID、运行 ID 与成功/失败标记，避免重复执行时覆盖。
 
 ### 3.3 阶段三：混合数据与 VLM Value Model 训练
 
@@ -365,10 +383,22 @@ source "$PROJECT_ROOT/.venv/bin/activate"
 python scripts/merge_datasets.py \
   --sources \
     "$WORK_ROOT/lerobot_datasets/libero_demo" \
-    "$WORK_ROOT/lerobot_datasets/libero_rollout_round1" \
+    "$WORK_ROOT/lerobot_datasets/libero_rollout_round1_libero_spatial" \
+    "$WORK_ROOT/lerobot_datasets/libero_rollout_round1_libero_object" \
+    "$WORK_ROOT/lerobot_datasets/libero_rollout_round1_libero_goal" \
+    "$WORK_ROOT/lerobot_datasets/libero_rollout_round1_libero_10" \
   --output "$WORK_ROOT/lerobot_datasets/libero_mixed_round1"
 
-# 2. 训练 VLM Value Model（用于后续优势估计，不作为仿真成功判定器）
+# 2. 核对合并规模（2,000 Expert + 1,200 Rollout）
+python - "$WORK_ROOT/lerobot_datasets/libero_mixed_round1/meta/info.json" <<'PY'
+import json, sys
+with open(sys.argv[1]) as f:
+    info = json.load(f)
+assert info["total_episodes"] == 3200, info["total_episodes"]
+print("Mixed dataset:", info["total_episodes"], "episodes")
+PY
+
+# 3. 训练 VLM Value Model（用于后续优势估计，不作为仿真成功判定器）
 python scripts/train_value.py \
   --data_dir "$WORK_ROOT/lerobot_datasets/libero_mixed_round1" \
   --checkpoint_dir "$WORK_ROOT/checkpoints/value_model/round1" \
